@@ -1,0 +1,176 @@
+# 0) Ensure clean working dir
+git config --global user.email "you@example.com"
+git config --global user.name "Your Name"
+
+# 1) Scaffold Next.js 14 + TS + Tailwind in the repo root
+npx create-next-app@latest . --typescript --tailwind --use-npm --app --eslint --src-dir --import-alias @/*
+
+# 2) Install deps
+npm i idb zod date-fns recharts html2pdf.js next-pwa workbox-window
+npm i -D vitest @testing-library/react @testing-library/jest-dom @testing-library/user-event @types/node
+
+# 3) PWA + config
+cat > next.config.mjs << 'EOF'
+import withPWA from "next-pwa";
+const isProd = process.env.NODE_ENV === "production";
+export default withPWA({
+  dest: "public",
+  disable: !isProd,
+})({
+  reactStrictMode: true,
+});
+EOF
+
+mkdir -p public
+cat > public/manifest.json << 'EOF'
+{
+  "name": "MedMind",
+  "short_name": "MedMind",
+  "display": "standalone",
+  "start_url": "/",
+  "background_color": "#ffffff",
+  "theme_color": "#0ea5e9",
+  "icons": [
+    {"src": "/icon-192.png","sizes": "192x192","type": "image/png"},
+    {"src": "/icon-512.png","sizes": "512x512","type": "image/png"}
+  ]
+}
+EOF
+# Placeholder icons
+curl -sL https://raw.githubusercontent.com/simple-icons/simple-icons/develop/icons/pill.svg -o /tmp/pill.svg || true
+convert -background white -size 512x512 -gravity center label:"💊" public/icon-512.png 2>/dev/null || cp placeholder_light_gray_block.png public/icon-512.png 2>/dev/null || true
+cp public/icon-512.png public/icon-192.png 2>/dev/null || true
+
+# 4) App shell, routes, and minimal pages
+mkdir -p src/app/(routes)/{meds,log,insights,reports,settings} src/lib src/utils src/components
+# Layout with manifest link
+cat > src/app/layout.tsx << 'EOF'
+import "./globals.css";
+export const metadata = {
+  title: "MedMind",
+  description: "Medication + symptom tracker (local, private).",
+  manifest: "/manifest.json",
+};
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en">
+      <body className="min-h-screen bg-slate-50 text-slate-900">
+        <main className="max-w-3xl mx-auto p-4">{children}</main>
+      </body>
+    </html>
+  );
+}
+EOF
+
+# Today page (/) stub with timeline + quick actions placeholder
+cat > src/app/page.tsx << 'EOF'
+"use client";
+export default function Home() {
+  return (
+    <div className="space-y-4">
+      <h1 className="text-2xl font-semibold">Today</h1>
+      <p className="text-sm text-slate-600">Timeline, Take / Snooze / Skip, quick symptom chips.</p>
+      <div className="rounded-xl border p-4 bg-white">No doses scheduled yet. Add a medication.</div>
+      <p className="text-xs text-slate-500">Disclaimer: Informational only; not medical advice.</p>
+    </div>
+  );
+}
+EOF
+
+# Minimal routes
+for r in meds log insights reports settings; do
+cat > "src/app/(routes)/$r/page.tsx" << 'EOF'
+export default function Page() {
+  return (
+    <div className="space-y-2">
+      <h1 className="text-xl font-semibold">Coming soon</h1>
+      <p className="text-slate-600 text-sm">Feature stub.</p>
+    </div>
+  );
+}
+EOF
+done
+
+# 5) Basic data types
+cat > src/lib/types.ts << 'EOF'
+export type Med = {
+  id: string; name: string; strength?: string; form?: "tablet"|"capsule"|"liquid"|"injection"|"other";
+  dose: string; instructions?: string;
+  schedule: { type: "fixed"|"prn"|"cycle";
+    times?: string[]; daysOfWeek?: number[]; cycleDays?: number; cycleOn?: number;
+    startDate: string; endDate?: string; withFood?: boolean; avoid?: string[];
+  };
+  refill?: { totalPills?: number; pillsPerDose?: number; lowAt?: number };
+  color?: string; icon?: string; createdAt: number; updatedAt: number;
+};
+export type DoseEvent = { id: string; medId: string; scheduledAt: number;
+  status: "pending"|"taken"|"missed"|"skipped"|"snoozed"; actedAt?: number; note?: string; };
+export type Symptom = { id: string; at: number; tags: string[]; severity?: number; notes?: string; linkedMedId?: string; };
+export type Vital = { id: string; at: number; kind: "bp"|"hr"|"weight"|"temp"|"glucose"; value: any };
+export type Insight = { id: string; at: number; kind: string; text: string; data?: any };
+EOF
+
+# 6) IndexedDB + crypto stubs
+cat > src/utils/db.ts << 'EOF'
+import { openDB } from "idb";
+export const dbPromise = openDB("medmind", 1, {
+  upgrade(db) {
+    db.createObjectStore("meds", { keyPath: "id" });
+    db.createObjectStore("doses", { keyPath: "id" });
+    db.createObjectStore("symptoms", { keyPath: "id" });
+    db.createObjectStore("vitals", { keyPath: "id" });
+    db.createObjectStore("insights", { keyPath: "id" });
+    db.createObjectStore("prefs");
+  }
+});
+EOF
+
+cat > src/utils/crypto.ts << 'EOF'
+export async function deriveKey(pin: string, salt?: Uint8Array) {
+  const enc = new TextEncoder();
+  const base = await crypto.subtle.importKey("raw", enc.encode(pin), "PBKDF2", false, ["deriveKey"]);
+  const s = salt ?? crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.deriveKey({ name: "PBKDF2", salt: s, iterations: 100000, hash: "SHA-256" },
+    base, { name: "AES-GCM", length: 256 }, false, ["encrypt","decrypt"]);
+  return { key, salt: s };
+}
+export async function encryptJson(pin: string, data: unknown) {
+  const { key, salt } = await deriveKey(pin);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const enc = new TextEncoder().encode(JSON.stringify(data));
+  const buf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, enc);
+  return { salt: Array.from(salt), iv: Array.from(iv), payload: Array.from(new Uint8Array(buf)) };
+}
+export async function decryptJson(pin: string, blob: any) {
+  const { salt, iv, payload } = blob;
+  const { key } = await deriveKey(pin, new Uint8Array(salt));
+  const buf = await crypto.subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(iv) }, key, new Uint8Array(payload));
+  return JSON.parse(new TextDecoder().decode(new Uint8Array(buf)));
+}
+EOF
+
+# 7) Service worker registration (next-pwa does most heavy lifting)
+# Tailwind already set by create-next-app; add small base styles if needed
+sed -i '1s/^/@tailwind base;\n@tailwind components;\n@tailwind utilities;\n\n/' src/app/globals.css
+
+# 8) README
+cat > README.md << 'EOF'
+# MedMind
+Privacy-first medication + symptom tracker (PWA). Local-only storage, optional PIN encryption.  
+**Disclaimer:** Informational support only; not medical advice.
+
+## Dev
+- `npm run dev`
+- `npm run build && npm run start`
+
+## Tech
+Next.js 14 (App Router), TypeScript, Tailwind, IndexedDB (idb), WebCrypto AES-GCM, next-pwa, recharts, date-fns, Vitest.
+
+## Privacy
+All health data stays in your browser. If you set a PIN, data is encrypted at rest (cannot be recovered if you forget the PIN).
+EOF
+
+# 9) Commit + push
+git add -A
+git commit -m "feat: scaffold MedMind PWA (Next.js 14, TS, Tailwind, PWA, IndexedDB, crypto stubs)"
+git push
